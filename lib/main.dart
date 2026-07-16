@@ -1,948 +1,1888 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+import 'dart:math' as math;
 
-void main() {
-  runApp(const MyApp());
-}
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'app_repository.dart';
+import 'investment_models.dart';
+import 'investment_page.dart';
+import 'models.dart';
+
+void main() => runApp(const MyApp());
 
 class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+  const MyApp({super.key, this.repository});
+
+  final AppRepository? repository;
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: '簡易記帳',
+      title: '安心記帳',
+      debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
         useMaterial3: true,
+        inputDecorationTheme: const InputDecorationTheme(
+          border: OutlineInputBorder(),
+        ),
       ),
-      home: const ExpenseTrackerPage(),
+      home: ExpenseTrackerPage(repository: repository),
     );
   }
 }
 
 class ExpenseTrackerPage extends StatefulWidget {
-  const ExpenseTrackerPage({super.key});
+  const ExpenseTrackerPage({super.key, this.repository});
+
+  final AppRepository? repository;
 
   @override
   State<ExpenseTrackerPage> createState() => _ExpenseTrackerPageState();
 }
 
 class _ExpenseTrackerPageState extends State<ExpenseTrackerPage> {
+  late final AppRepository _repository;
+  AppData _data = AppData();
+  bool _loading = true;
   int _selectedIndex = 0;
+  DateTime _selectedMonth = DateTime(DateTime.now().year, DateTime.now().month);
 
-  final List<ExpenseRecord> _records = [
-    // ExpenseRecord(
-    //   title: '午餐',
-    //   amount: 120,
-    //   isExpense: true,
-    //   icon: Icons.fastfood,
-    //   date: DateTime.now(),
-    //   paymentMethod: '現金',
-    // ),
-    // ExpenseRecord(
-    //   title: '薪水',
-    //   amount: 30000,
-    //   isExpense: false,
-    //   icon: Icons.account_balance_wallet,
-    //   date: DateTime.now(),
-    //   paymentMethod: '匯款',
-    //   accountName: 'A銀行帳戶',
-    // ),
-  ];
+  @override
+  void initState() {
+    super.initState();
+    _repository = widget.repository ?? AppRepository();
+    unawaited(_load());
+  }
 
-  final List<AccountItem> _accounts = [];
+  Future<void> _load() async {
+    final data = await _repository.load();
+    if (!mounted) return;
+    setState(() {
+      _data = data;
+      _loading = false;
+    });
+  }
 
-  String _selectedRange = '月';
-  DateTime? _selectedDate;
-  String? _selectedAccountFilter;
+  Future<void> _save() => _repository.save(_data);
 
-  static const List<String> _paymentMethods = ['現金', '信用卡', '匯款', '電子支付'];
+  void _commit(VoidCallback mutation) {
+    setState(mutation);
+    unawaited(_save());
+  }
 
-  Future<void> _showAccountDialog({AccountItem? account, String? initialCategory}) async {
-    final nameController = TextEditingController(text: account?.name ?? '');
-    final balanceController = TextEditingController(
-      text: account == null ? '0' : account.initialBalance.toStringAsFixed(0),
-    );
-    String selectedCategory = account?.category ?? initialCategory ?? '銀行帳戶';
-    final oldName = account?.name;
+  Account? _account(String? id) {
+    for (final account in _data.accounts) {
+      if (account.id == id) return account;
+    }
+    return null;
+  }
 
-    await showDialog<void>(
+  FinanceCategory? _category(String? id) {
+    for (final category in _data.categories) {
+      if (category.id == id) return category;
+    }
+    return null;
+  }
+
+  int _accountBalance(Account account) {
+    var balance = account.openingBalanceCents;
+    for (final entry in _data.entries) {
+      if (entry.fromAccountId == account.id) balance -= entry.amountCents;
+      if (entry.toAccountId == account.id) balance += entry.amountCents;
+    }
+    final linkedInvestmentIds = _data.investmentAccounts
+        .where((item) => item.settlementAccountId == account.id)
+        .map((item) => item.id)
+        .toSet();
+    for (final activity in _data.investmentActivities) {
+      if (activity.affectSettlementBalance &&
+          linkedInvestmentIds.contains(activity.investmentAccountId)) {
+        balance += activity.settlementCashFlowCents;
+      }
+    }
+    return balance;
+  }
+
+  int get _portfolioMarketValue {
+    var total = 0;
+    for (final investmentAccount in _data.investmentAccounts) {
+      for (final security in _data.securities) {
+        final hasActivity = _data.investmentActivities.any((item) =>
+            item.investmentAccountId == investmentAccount.id &&
+            item.securityId == security.id);
+        if (!hasActivity) continue;
+        total += calculatePosition(
+          investmentAccountId: investmentAccount.id,
+          security: security,
+          activities: _data.investmentActivities,
+        ).marketValueCents;
+      }
+    }
+    return total;
+  }
+
+  int get _netWorth =>
+      _data.accounts
+          .fold(0, (total, account) => total + _accountBalance(account)) +
+      _portfolioMarketValue;
+
+  List<LedgerEntry> get _monthEntries {
+    final result = _data.entries.where((entry) {
+      return entry.occurredAt.year == _selectedMonth.year &&
+          entry.occurredAt.month == _selectedMonth.month;
+    }).toList();
+    result.sort((a, b) => b.occurredAt.compareTo(a.occurredAt));
+    return result;
+  }
+
+  int get _monthIncome => _monthEntries
+      .where((entry) => entry.type == EntryType.income)
+      .fold(0, (total, entry) => total + entry.amountCents);
+
+  int get _monthExpense => _monthEntries.fold(0, (total, entry) {
+        if (entry.type == EntryType.expense) return total + entry.amountCents;
+        if (entry.type == EntryType.refund) return total - entry.amountCents;
+        return total;
+      });
+
+  int _categoryExpense(String categoryId) =>
+      _monthEntries.fold(0, (total, entry) {
+        if (entry.categoryId != categoryId) return total;
+        if (entry.type == EntryType.expense) return total + entry.amountCents;
+        if (entry.type == EntryType.refund) return total - entry.amountCents;
+        return total;
+      });
+
+  void _changeMonth(int delta) {
+    setState(() {
+      _selectedMonth =
+          DateTime(_selectedMonth.year, _selectedMonth.month + delta);
+    });
+  }
+
+  String _monthTitle(DateTime value) => '${value.year} 年 ${value.month} 月';
+
+  IconData _accountIcon(AccountType type) => switch (type) {
+        AccountType.cash => Icons.payments_outlined,
+        AccountType.bank => Icons.account_balance_outlined,
+        AccountType.creditCard => Icons.credit_card,
+        AccountType.eWallet => Icons.phone_android,
+      };
+
+  Future<void> _showAccountDialog({Account? existing}) async {
+    final formKey = GlobalKey<FormState>();
+    var name = existing?.name ?? '';
+    var type = existing?.type ?? AccountType.bank;
+    var openingText = formatMoney(existing?.openingBalanceCents ?? 0);
+    var statementDay = existing?.statementDay ?? 15;
+    var dueDay = existing?.dueDay ?? 5;
+
+    final result = await showDialog<Account>(
       context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: Text(account == null ? '新增帳戶' : '編輯帳戶'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<String>(
-                  value: selectedCategory,
-                  decoration: const InputDecoration(labelText: '帳戶類型'),
-                  items: const [
-                    DropdownMenuItem(value: '現金', child: Text('現金')),
-                    DropdownMenuItem(value: '銀行帳戶', child: Text('銀行帳戶')),
-                    DropdownMenuItem(value: '信用卡', child: Text('信用卡')),
-                    DropdownMenuItem(value: '電子支付', child: Text('電子支付')),
-                    DropdownMenuItem(value: '悠遊卡', child: Text('悠遊卡')),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(existing == null ? '新增帳戶' : '編輯帳戶'),
+          content: SizedBox(
+            width: 420,
+            child: Form(
+              key: formKey,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextFormField(
+                      initialValue: name,
+                      decoration: const InputDecoration(labelText: '帳戶名稱'),
+                      onChanged: (value) => name = value,
+                      validator: (value) {
+                        final text = value?.trim() ?? '';
+                        if (text.isEmpty) return '請輸入帳戶名稱';
+                        final duplicated = _data.accounts.any(
+                          (item) =>
+                              item.id != existing?.id &&
+                              item.name.toLowerCase() == text.toLowerCase(),
+                        );
+                        return duplicated ? '帳戶名稱不可重複' : null;
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<AccountType>(
+                      value: type,
+                      decoration: const InputDecoration(labelText: '帳戶類型'),
+                      items: AccountType.values
+                          .map((item) => DropdownMenuItem(
+                                value: item,
+                                child: Text(item.label),
+                              ))
+                          .toList(),
+                      onChanged: (value) {
+                        if (value != null) setDialogState(() => type = value);
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      initialValue: openingText,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                        signed: true,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: '期初餘額',
+                        helperText: type == AccountType.creditCard
+                            ? '已有欠款請輸入負數'
+                            : '輸入當前帳戶餘額',
+                      ),
+                      onChanged: (value) => openingText = value,
+                      validator: (value) =>
+                          parseMoneyToCents(value ?? '') == null
+                              ? '請輸入有效金額'
+                              : null,
+                    ),
+                    if (type == AccountType.creditCard) ...[
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              value: statementDay,
+                              decoration:
+                                  const InputDecoration(labelText: '每月結帳日'),
+                              items: List.generate(
+                                28,
+                                (index) => DropdownMenuItem(
+                                  value: index + 1,
+                                  child: Text('${index + 1} 日'),
+                                ),
+                              ),
+                              onChanged: (value) =>
+                                  statementDay = value ?? statementDay,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              value: dueDay,
+                              decoration:
+                                  const InputDecoration(labelText: '每月繳款日'),
+                              items: List.generate(
+                                28,
+                                (index) => DropdownMenuItem(
+                                  value: index + 1,
+                                  child: Text('${index + 1} 日'),
+                                ),
+                              ),
+                              onChanged: (value) => dueDay = value ?? dueDay,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
-                  onChanged: (value) {
-                    if (value != null) {
-                      selectedCategory = value;
-                    }
-                  },
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: nameController,
-                  decoration: const InputDecoration(labelText: '帳戶名稱'),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: balanceController,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: '初始餘額'),
-                ),
-              ],
+              ),
             ),
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
+              onPressed: () => Navigator.pop(dialogContext),
               child: const Text('取消'),
             ),
             FilledButton(
               onPressed: () {
-                final name = nameController.text.trim();
-                final balance = double.tryParse(balanceController.text) ?? 0;
-                if (name.isEmpty) {
-                  return;
-                }
-                setState(() {
-                  if (account == null) {
-                    _accounts.add(
-                      AccountItem(name: name, initialBalance: balance, category: selectedCategory),
-                    );
-                  } else {
-                    final index = _accounts.indexOf(account);
-                    if (index >= 0) {
-                      _accounts[index] = AccountItem(
-                        name: name,
-                        initialBalance: balance,
-                        category: selectedCategory,
-                      );
-                      for (final record in _records) {
-                        if (record.accountName == oldName) {
-                          record.accountName = name;
-                        }
-                      }
-                    }
-                  }
-                  if (_selectedAccountFilter != null && _selectedAccountFilter == oldName) {
-                    _selectedAccountFilter = name;
-                  }
-                });
-                Navigator.of(dialogContext).pop();
+                if (!(formKey.currentState?.validate() ?? false)) return;
+                Navigator.pop(
+                  dialogContext,
+                  Account(
+                    id: existing?.id ?? newId('account'),
+                    name: name.trim(),
+                    type: type,
+                    openingBalanceCents: parseMoneyToCents(openingText)!,
+                    statementDay:
+                        type == AccountType.creditCard ? statementDay : null,
+                    dueDay: type == AccountType.creditCard ? dueDay : null,
+                  ),
+                );
               },
-              child: Text(account == null ? '新增帳戶' : '儲存帳戶'),
+              child: const Text('儲存'),
             ),
           ],
-        );
-      },
+        ),
+      ),
     );
-  }
-
-  Future<void> _deleteAccount(AccountItem account) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: const Text('刪除帳戶'),
-          content: Text('確定要刪除帳戶「${account.name}」嗎？相關交易將解除帳戶連結。'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('刪除'),
-            ),
-          ],
-        );
-      },
-    );
-
-    if (confirmed != true) {
-      return;
-    }
-
-    setState(() {
-      _accounts.remove(account);
-      for (final record in _records) {
-        if (record.accountName == account.name) {
-          record.accountName = null;
-        }
-      }
-      if (_selectedAccountFilter == account.name) {
-        _selectedAccountFilter = null;
+    if (result == null) return;
+    _commit(() {
+      final index = _data.accounts.indexWhere((item) => item.id == result.id);
+      if (index < 0) {
+        _data.accounts.add(result);
+      } else {
+        _data.accounts[index] = result;
       }
     });
   }
 
-  Future<void> _showAccountTransactionsDialog(AccountItem account) async {
-    final relatedRecords = _getRecordsForAccount(account);
-
+  Future<void> _showAccountsManager() async {
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: Text('帳戶交易：${account.name}'),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('帳戶管理'),
           content: SizedBox(
-            width: 320,
-            child: relatedRecords.isEmpty
-                ? const Text('目前沒有此帳戶相關交易')
+            width: 500,
+            child: _data.accounts.isEmpty
+                ? const Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text('尚未建立帳戶'),
+                  )
                 : ListView.builder(
                     shrinkWrap: true,
-                    itemCount: relatedRecords.length,
+                    itemCount: _data.accounts.length,
                     itemBuilder: (context, index) {
-                      final record = relatedRecords[index];
+                      final account = _data.accounts[index];
                       return ListTile(
-                        title: Text(record.title),
+                        leading: Icon(_accountIcon(account.type)),
+                        title: Text(account.name),
                         subtitle: Text(
-                          '${record.isExpense ? '支出' : '收入'} • ${record.amount.toStringAsFixed(0)} 元',
+                          '${account.type.label} • ${formatMoney(_accountBalance(account))} 元',
+                        ),
+                        onTap: () async {
+                          await _showAccountDialog(existing: account);
+                          if (dialogContext.mounted) setDialogState(() {});
+                        },
+                        trailing: IconButton(
+                          tooltip: '刪除',
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () async {
+                            final used = _data.entries.any((entry) =>
+                                entry.fromAccountId == account.id ||
+                                entry.toAccountId == account.id);
+                            if (used) {
+                              _message('此帳戶已有交易，無法刪除');
+                              return;
+                            }
+                            _commit(() {
+                              _data.accounts
+                                  .removeWhere((item) => item.id == account.id);
+                              _data.bills.removeWhere((item) =>
+                                  item.accountId == account.id ||
+                                  item.toAccountId == account.id);
+                            });
+                            setDialogState(() {});
+                          },
                         ),
                       );
                     },
                   ),
           ),
           actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('關閉'),
+            TextButton.icon(
+              onPressed: () async {
+                await _showAccountDialog();
+                if (dialogContext.mounted) setDialogState(() {});
+              },
+              icon: const Icon(Icons.add),
+              label: const Text('新增帳戶'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('完成'),
             ),
           ],
-        );
-      },
+        ),
+      ),
     );
   }
 
-  Future<void> _showRecordDialog({ExpenseRecord? record, required int? index}) async {
-    final titleController = TextEditingController(text: record?.title ?? '');
-    final amountController = TextEditingController(
-      text: record == null ? '' : record.amount.toStringAsFixed(0),
-    );
-    bool isExpense = record?.isExpense ?? true;
-    IconData selectedIcon = record?.icon ?? Icons.attach_money;
-    DateTime selectedDate = record?.date ?? DateTime.now();
-    String selectedPaymentMethod = record?.paymentMethod ?? '現金';
-    String? selectedAccountName = record?.accountName;
-
-    await showDialog<void>(
+  Future<void> _showCategoryDialog({FinanceCategory? existing}) async {
+    final formKey = GlobalKey<FormState>();
+    var name = existing?.name ?? '';
+    var kind = existing?.kind ?? CategoryKind.expense;
+    final result = await showDialog<FinanceCategory>(
       context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: Text(record == null ? '新增記帳' : '編輯記帳'),
-          content: StatefulBuilder(
-            builder: (context, setDialogState) {
-              final relevantAccounts = _getAccountsForPayment(selectedPaymentMethod);
-              if (selectedAccountName != null &&
-                  !relevantAccounts.any((account) => account.name == selectedAccountName)) {
-                selectedAccountName = null;
-              }
-              if (selectedAccountName == null && relevantAccounts.isNotEmpty) {
-                selectedAccountName = relevantAccounts.first.name;
-              }
-
-              return SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TextField(
-                      controller: titleController,
-                      decoration: const InputDecoration(labelText: '項目名稱'),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: amountController,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(labelText: '金額'),
-                    ),
-                    const SizedBox(height: 12),
-                    DropdownButtonFormField<bool>(
-                      value: isExpense,
-                      decoration: const InputDecoration(labelText: '類型'),
-                      items: const [
-                        DropdownMenuItem(value: true, child: Text('支出')),
-                        DropdownMenuItem(value: false, child: Text('收入')),
-                      ],
-                      onChanged: (value) {
-                        if (value != null) {
-                          setDialogState(() {
-                            isExpense = value;
-                          });
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      value: selectedPaymentMethod,
-                      decoration: const InputDecoration(labelText: '付款方式'),
-                      items: _paymentMethods.map((method) {
-                        return DropdownMenuItem(value: method, child: Text(method));
-                      }).toList(),
-                      onChanged: (value) {
-                        if (value != null) {
-                          setDialogState(() {
-                            selectedPaymentMethod = value;
-                            if (value == '現金') {
-                              selectedAccountName = null;
-                            } else {
-                              final available = _getAccountsForPayment(value);
-                              selectedAccountName = available.isNotEmpty ? available.first.name : null;
-                            }
-                          });
-                        }
-                      },
-                    ),
-                    if (relevantAccounts.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      if (relevantAccounts.isEmpty)
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text('目前沒有可用帳戶，請先新增'),
-                            const SizedBox(height: 8),
-                            TextButton.icon(
-                              onPressed: () {
-                                Navigator.of(dialogContext).pop();
-                                _showAccountDialog(initialCategory: selectedPaymentMethod == '信用卡'
-                                    ? '信用卡'
-                                    : selectedPaymentMethod == '匯款'
-                                        ? '銀行帳戶'
-                                        : selectedPaymentMethod == '現金'
-                                            ? '現金'
-                                            : '電子支付');
-                              },
-                              icon: const Icon(Icons.add),
-                              label: const Text('新增帳戶'),
-                            ),
-                          ],
-                        )
-                      else
-                        Column(
-                          children: [
-                            DropdownButtonFormField<String>(
-                              value: selectedAccountName,
-                              decoration: InputDecoration(
-                                labelText: selectedPaymentMethod == '信用卡'
-                                    ? '信用卡'
-                                    : selectedPaymentMethod == '匯款'
-                                        ? '匯出帳戶'
-                                        : '電子支付帳戶',
-                              ),
-                              items: relevantAccounts.map((account) {
-                                return DropdownMenuItem(value: account.name, child: Text(account.name));
-                              }).toList(),
-                              onChanged: (value) {
-                                if (value != null) {
-                                  setDialogState(() {
-                                    selectedAccountName = value;
-                                  });
-                                }
-                              },
-                            ),
-                            const SizedBox(height: 8),
-                            TextButton.icon(
-                              onPressed: () {
-                                Navigator.of(dialogContext).pop();
-                                _showAccountDialog(initialCategory: selectedPaymentMethod == '信用卡'
-                                    ? '信用卡'
-                                    : selectedPaymentMethod == '匯款'
-                                        ? '銀行帳戶'
-                                        : selectedPaymentMethod == '現金'
-                                            ? '現金'
-                                            : '電子支付');
-                              },
-                              icon: const Icon(Icons.add),
-                              label: const Text('新增帳戶'),
-                            ),
-                          ],
-                        ),
-                    ],
-                    const SizedBox(height: 12),
-                    InkWell(
-                      onTap: () async {
-                        final picked = await showDatePicker(
-                          context: context,
-                          initialDate: selectedDate,
-                          firstDate: DateTime(2020),
-                          lastDate: DateTime(2100),
-                        );
-                        if (picked != null) {
-                          setDialogState(() {
-                            selectedDate = picked;
-                          });
-                        }
-                      },
-                      child: InputDecorator(
-                        decoration: const InputDecoration(labelText: '日期'),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text('${selectedDate.year}/${selectedDate.month}/${selectedDate.day}'),
-                            const Icon(Icons.calendar_today),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    const Text('圖示'),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      children: [
-                        Icons.fastfood,
-                        Icons.house,
-                        Icons.water_drop,
-                        Icons.router,
-                        Icons.movie,
-                        Icons.shopping_bag,
-                        Icons.local_taxi,
-                        Icons.school,
-                        Icons.sports_esports,
-                        Icons.flight,
-                      ].map((icon) {
-                        final isSelected = icon == selectedIcon;
-                        return GestureDetector(
-                          onTap: () {
-                            setDialogState(() {
-                              selectedIcon = icon;
-                            });
-                          },
-                          child: Container(
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: isSelected ? Colors.teal : Colors.grey[200],
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Icon(icon, color: isSelected ? Colors.white : Colors.black),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                  ],
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(existing == null ? '新增分類' : '編輯分類'),
+          content: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  initialValue: name,
+                  decoration: const InputDecoration(labelText: '分類名稱'),
+                  onChanged: (value) => name = value,
+                  validator: (value) {
+                    final text = value?.trim() ?? '';
+                    if (text.isEmpty) return '請輸入分類名稱';
+                    return _data.categories.any((item) =>
+                            item.id != existing?.id &&
+                            item.name.toLowerCase() == text.toLowerCase())
+                        ? '分類名稱不可重複'
+                        : null;
+                  },
                 ),
-              );
-            },
+                const SizedBox(height: 12),
+                DropdownButtonFormField<CategoryKind>(
+                  value: kind,
+                  decoration: const InputDecoration(labelText: '分類類型'),
+                  items: CategoryKind.values
+                      .map((item) => DropdownMenuItem(
+                            value: item,
+                            child: Text(item.label),
+                          ))
+                      .toList(),
+                  onChanged: existing == null
+                      ? (value) {
+                          if (value != null) setDialogState(() => kind = value);
+                        }
+                      : null,
+                ),
+              ],
+            ),
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
+              onPressed: () => Navigator.pop(dialogContext),
               child: const Text('取消'),
             ),
             FilledButton(
               onPressed: () {
-                final title = titleController.text.trim();
-                final amount = double.tryParse(amountController.text) ?? 0;
-                if (title.isEmpty) {
-                  return;
-                }
-
-                setState(() {
-                  final newRecord = ExpenseRecord(
-                    title: title,
-                    amount: amount,
-                    isExpense: isExpense,
-                    icon: selectedIcon,
-                    date: selectedDate,
-                    paymentMethod: selectedPaymentMethod,
-                    accountName: selectedAccountName,
-                  );
-                  if (record == null) {
-                    _records.add(newRecord);
-                  } else if (index != null) {
-                    _records[index] = newRecord;
-                  }
-                });
-                Navigator.of(dialogContext).pop();
+                if (!(formKey.currentState?.validate() ?? false)) return;
+                Navigator.pop(
+                  dialogContext,
+                  FinanceCategory(
+                    id: existing?.id ?? newId('category'),
+                    name: name.trim(),
+                    kind: kind,
+                  ),
+                );
               },
-              child: Text(record == null ? '新增' : '儲存'),
+              child: const Text('儲存'),
             ),
           ],
-        );
-      },
+        ),
+      ),
     );
-  }
-
-  List<AccountItem> _getAccountsForPayment(String paymentMethod) {
-    switch (paymentMethod) {
-      case '現金':
-        return _accounts.where((account) => account.category == '現金').toList();
-      case '信用卡':
-        return _accounts.where((account) => account.category == '信用卡').toList();
-      case '匯款':
-        return _accounts.where((account) => account.category == '銀行帳戶').toList();
-      case '電子支付':
-        return _accounts.where((account) => account.category == '電子支付' || account.category == '悠遊卡').toList();
-      default:
-        return [];
-    }
-  }
-
-  double _getAccountChange(AccountItem account) {
-    return _records.where((record) {
-      return record.accountName == account.name;
-    }).fold<double>(0, (sum, record) {
-      return record.isExpense ? sum - record.amount : sum + record.amount;
+    if (result == null) return;
+    _commit(() {
+      final index = _data.categories.indexWhere((item) => item.id == result.id);
+      if (index < 0) {
+        _data.categories.add(result);
+      } else {
+        _data.categories[index] = result;
+      }
     });
   }
 
-  double _getAccountBalance(AccountItem account) {
-    return account.initialBalance + _getAccountChange(account);
+  Future<void> _showCategoriesManager() async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('分類管理'),
+          content: SizedBox(
+            width: 480,
+            child: ListView(
+              shrinkWrap: true,
+              children: CategoryKind.values.expand((kind) {
+                final items =
+                    _data.categories.where((item) => item.kind == kind);
+                return [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                    child: Text(kind.label,
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                  ),
+                  ...items.map((category) => ListTile(
+                        title: Text(category.name),
+                        onTap: () async {
+                          await _showCategoryDialog(existing: category);
+                          if (dialogContext.mounted) setDialogState(() {});
+                        },
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () {
+                            final used = _data.entries.any(
+                                    (item) => item.categoryId == category.id) ||
+                                _data.budgets.any(
+                                    (item) => item.categoryId == category.id) ||
+                                _data.bills.any(
+                                    (item) => item.categoryId == category.id);
+                            if (used) {
+                              _message('此分類已被使用，無法刪除');
+                              return;
+                            }
+                            _commit(() => _data.categories
+                                .removeWhere((item) => item.id == category.id));
+                            setDialogState(() {});
+                          },
+                        ),
+                      )),
+                ];
+              }).toList(),
+            ),
+          ),
+          actions: [
+            TextButton.icon(
+              onPressed: () async {
+                await _showCategoryDialog();
+                if (dialogContext.mounted) setDialogState(() {});
+              },
+              icon: const Icon(Icons.add),
+              label: const Text('新增分類'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('完成'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
-  List<ExpenseRecord> _getRecordsForAccount(AccountItem account) {
-    return _records.where((record) => record.accountName == account.name).toList();
+  Future<void> _showEntryDialog({LedgerEntry? existing}) async {
+    if (_data.accounts.isEmpty) {
+      _message('請先建立至少一個帳戶');
+      await _showAccountDialog();
+      if (!mounted) return;
+      if (_data.accounts.isEmpty) return;
+    }
+    final formKey = GlobalKey<FormState>();
+    var type = existing?.type ?? EntryType.expense;
+    var title = existing?.title ?? '';
+    var amountText = existing == null ? '' : formatMoney(existing.amountCents);
+    var date = existing?.occurredAt ?? DateTime.now();
+    var note = existing?.note ?? '';
+    String? categoryId = existing?.categoryId;
+    String? fromAccountId = existing?.fromAccountId;
+    String? toAccountId = existing?.toAccountId;
+
+    void normalize() {
+      final categories = _data.categories.where((category) {
+        final expected = type == EntryType.income
+            ? CategoryKind.income
+            : CategoryKind.expense;
+        return category.kind == expected;
+      }).toList();
+      if (type != EntryType.transfer &&
+          !categories.any((item) => item.id == categoryId)) {
+        categoryId = categories.isEmpty ? null : categories.first.id;
+      }
+      if (type == EntryType.expense) {
+        fromAccountId ??= _data.accounts.first.id;
+        toAccountId = null;
+      } else if (type == EntryType.income || type == EntryType.refund) {
+        toAccountId ??= _data.accounts.first.id;
+        fromAccountId = null;
+      } else {
+        categoryId = null;
+        fromAccountId ??= _data.accounts.first.id;
+        final alternatives =
+            _data.accounts.where((item) => item.id != fromAccountId).toList();
+        if (!alternatives.any((item) => item.id == toAccountId)) {
+          toAccountId = alternatives.isEmpty ? null : alternatives.first.id;
+        }
+      }
+    }
+
+    normalize();
+    final result = await showDialog<LedgerEntry>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final categories = _data.categories.where((category) {
+            final expected = type == EntryType.income
+                ? CategoryKind.income
+                : CategoryKind.expense;
+            return category.kind == expected;
+          }).toList();
+          return AlertDialog(
+            title: Text(existing == null ? '新增交易' : '編輯交易'),
+            content: SizedBox(
+              width: 480,
+              child: Form(
+                key: formKey,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SegmentedButton<EntryType>(
+                        segments: EntryType.values
+                            .map((item) => ButtonSegment(
+                                  value: item,
+                                  label: Text(item.label),
+                                ))
+                            .toList(),
+                        selected: {type},
+                        onSelectionChanged: (selection) {
+                          setDialogState(() {
+                            type = selection.first;
+                            fromAccountId = null;
+                            toAccountId = null;
+                            categoryId = null;
+                            normalize();
+                          });
+                        },
+                      ),
+                      const SizedBox(height: 16),
+                      TextFormField(
+                        initialValue: title,
+                        decoration: const InputDecoration(labelText: '項目名稱'),
+                        textInputAction: TextInputAction.next,
+                        onChanged: (value) => title = value,
+                        validator: (value) =>
+                            (value?.trim().isEmpty ?? true) ? '請輸入項目名稱' : null,
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        initialValue: amountText,
+                        keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true),
+                        decoration: const InputDecoration(labelText: '金額'),
+                        onChanged: (value) => amountText = value,
+                        validator: (value) {
+                          final cents = parseMoneyToCents(value ?? '');
+                          return cents == null || cents <= 0
+                              ? '請輸入大於 0 的金額'
+                              : null;
+                        },
+                      ),
+                      if (type != EntryType.transfer) ...[
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String>(
+                          value: categories.any((item) => item.id == categoryId)
+                              ? categoryId
+                              : null,
+                          decoration: const InputDecoration(labelText: '分類'),
+                          items: categories
+                              .map((item) => DropdownMenuItem(
+                                    value: item.id,
+                                    child: Text(item.name),
+                                  ))
+                              .toList(),
+                          onChanged: (value) => categoryId = value,
+                          validator: (value) => value == null ? '請選擇分類' : null,
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      if (type == EntryType.expense)
+                        _accountDropdown(
+                          label: '付款帳戶',
+                          value: fromAccountId,
+                          onChanged: (value) => fromAccountId = value,
+                        )
+                      else if (type == EntryType.income ||
+                          type == EntryType.refund)
+                        _accountDropdown(
+                          label: type == EntryType.refund ? '退回帳戶' : '入帳帳戶',
+                          value: toAccountId,
+                          onChanged: (value) => toAccountId = value,
+                        )
+                      else ...[
+                        _accountDropdown(
+                          label: '轉出帳戶',
+                          value: fromAccountId,
+                          onChanged: (value) {
+                            setDialogState(() {
+                              fromAccountId = value;
+                              if (toAccountId == value) toAccountId = null;
+                              normalize();
+                            });
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String>(
+                          value: _data.accounts.any((item) =>
+                                  item.id == toAccountId &&
+                                  item.id != fromAccountId)
+                              ? toAccountId
+                              : null,
+                          decoration: const InputDecoration(labelText: '轉入帳戶'),
+                          items: _data.accounts
+                              .where((item) => item.id != fromAccountId)
+                              .map((item) => DropdownMenuItem(
+                                    value: item.id,
+                                    child: Text(item.name),
+                                  ))
+                              .toList(),
+                          onChanged: (value) => toAccountId = value,
+                          validator: (value) =>
+                              value == null ? '請選擇轉入帳戶' : null,
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        shape: RoundedRectangleBorder(
+                          side: BorderSide(
+                              color: Theme.of(context).colorScheme.outline),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        title: const Text('交易日期'),
+                        subtitle:
+                            Text('${date.year}/${date.month}/${date.day}'),
+                        trailing: const Icon(Icons.calendar_month),
+                        onTap: () async {
+                          final picked = await showDatePicker(
+                            context: context,
+                            initialDate: date,
+                            firstDate: DateTime(2000),
+                            lastDate: DateTime(2100),
+                          );
+                          if (picked != null) {
+                            setDialogState(() => date = picked);
+                          }
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        initialValue: note,
+                        maxLines: 2,
+                        decoration: const InputDecoration(labelText: '備註（選填）'),
+                        onChanged: (value) => note = value,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (!(formKey.currentState?.validate() ?? false)) return;
+                  Navigator.pop(
+                    dialogContext,
+                    LedgerEntry(
+                      id: existing?.id ?? newId('entry'),
+                      title: title.trim(),
+                      type: type,
+                      amountCents: parseMoneyToCents(amountText)!,
+                      occurredAt: date,
+                      categoryId:
+                          type == EntryType.transfer ? null : categoryId,
+                      fromAccountId: fromAccountId,
+                      toAccountId: toAccountId,
+                      note: note.trim(),
+                    ),
+                  );
+                },
+                child: const Text('儲存'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (result == null) return;
+    _commit(() {
+      final index = _data.entries.indexWhere((item) => item.id == result.id);
+      if (index < 0) {
+        _data.entries.add(result);
+      } else {
+        _data.entries[index] = result;
+      }
+    });
   }
 
-  double _getTotalAccountBalance() {
-    return _accounts.fold<double>(0, (sum, account) => sum + _getAccountBalance(account));
+  DropdownButtonFormField<String> _accountDropdown({
+    required String label,
+    required String? value,
+    required ValueChanged<String?> onChanged,
+  }) {
+    return DropdownButtonFormField<String>(
+      value: _data.accounts.any((item) => item.id == value) ? value : null,
+      decoration: InputDecoration(labelText: label),
+      items: _data.accounts
+          .map((item) => DropdownMenuItem(
+                value: item.id,
+                child: Text(item.name),
+              ))
+          .toList(),
+      onChanged: onChanged,
+      validator: (value) => value == null ? '請選擇帳戶' : null,
+    );
+  }
+
+  Future<void> _deleteEntry(LedgerEntry entry) async {
+    final confirmed = await _confirm('刪除交易', '確定要刪除「${entry.title}」嗎？');
+    if (!confirmed) return;
+    _commit(() => _data.entries.removeWhere((item) => item.id == entry.id));
+  }
+
+  Future<void> _showBudgetDialog({BudgetPlan? existing}) async {
+    final availableCategories = _data.categories
+        .where((category) =>
+            category.kind == CategoryKind.expense &&
+            (existing?.categoryId == category.id ||
+                !_data.budgets
+                    .any((budget) => budget.categoryId == category.id)))
+        .toList();
+    if (availableCategories.isEmpty) {
+      _message('所有支出分類都已設定預算');
+      return;
+    }
+    final formKey = GlobalKey<FormState>();
+    var categoryId = existing?.categoryId ?? availableCategories.first.id;
+    var limitText =
+        existing == null ? '' : formatMoney(existing.monthlyLimitCents);
+    final result = await showDialog<BudgetPlan>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(existing == null ? '新增預算' : '編輯預算'),
+        content: Form(
+          key: formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                value: categoryId,
+                decoration: const InputDecoration(labelText: '支出分類'),
+                items: availableCategories
+                    .map((item) => DropdownMenuItem(
+                          value: item.id,
+                          child: Text(item.name),
+                        ))
+                    .toList(),
+                onChanged: (value) => categoryId = value ?? categoryId,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                initialValue: limitText,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: '每月預算'),
+                onChanged: (value) => limitText = value,
+                validator: (value) {
+                  final cents = parseMoneyToCents(value ?? '');
+                  return cents == null || cents <= 0 ? '請輸入大於 0 的金額' : null;
+                },
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (!(formKey.currentState?.validate() ?? false)) return;
+              Navigator.pop(
+                dialogContext,
+                BudgetPlan(
+                  id: existing?.id ?? newId('budget'),
+                  categoryId: categoryId,
+                  monthlyLimitCents: parseMoneyToCents(limitText)!,
+                ),
+              );
+            },
+            child: const Text('儲存'),
+          ),
+        ],
+      ),
+    );
+    if (result == null) return;
+    _commit(() {
+      final index = _data.budgets.indexWhere((item) => item.id == result.id);
+      if (index < 0) {
+        _data.budgets.add(result);
+      } else {
+        _data.budgets[index] = result;
+      }
+    });
+  }
+
+  Future<void> _showBillDialog({RecurringBill? existing}) async {
+    if (_data.accounts.isEmpty) {
+      _message('請先建立帳戶');
+      return;
+    }
+    final expenseCategories = _data.categories
+        .where((item) => item.kind == CategoryKind.expense)
+        .toList();
+    final creditCards = _data.accounts
+        .where((item) => item.type == AccountType.creditCard)
+        .toList();
+    final formKey = GlobalKey<FormState>();
+    var title = existing?.title ?? '';
+    var amountText = existing == null ? '' : formatMoney(existing.amountCents);
+    var dueDay = existing?.dueDay ?? 5;
+    var accountId = existing?.accountId ?? _data.accounts.first.id;
+    var billType = existing?.type ?? BillType.expense;
+    String? categoryId = existing?.categoryId ??
+        (expenseCategories.isEmpty ? null : expenseCategories.first.id);
+    String? toAccountId = existing?.toAccountId ??
+        (creditCards.isEmpty ? null : creditCards.first.id);
+    var autopay = existing?.autopay ?? false;
+    final result = await showDialog<RecurringBill>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(existing == null ? '新增定期帳單' : '編輯定期帳單'),
+          content: SizedBox(
+            width: 460,
+            child: Form(
+              key: formKey,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    DropdownButtonFormField<BillType>(
+                      value: billType,
+                      decoration: const InputDecoration(labelText: '帳單類型'),
+                      items: BillType.values
+                          .map((item) => DropdownMenuItem(
+                                value: item,
+                                child: Text(item.label),
+                              ))
+                          .toList(),
+                      onChanged: (value) {
+                        if (value != null) {
+                          setDialogState(() => billType = value);
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      initialValue: title,
+                      decoration: const InputDecoration(labelText: '帳單名稱'),
+                      onChanged: (value) => title = value,
+                      validator: (value) =>
+                          (value?.trim().isEmpty ?? true) ? '請輸入帳單名稱' : null,
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      initialValue: amountText,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      decoration: const InputDecoration(labelText: '預計金額'),
+                      onChanged: (value) => amountText = value,
+                      validator: (value) {
+                        final cents = parseMoneyToCents(value ?? '');
+                        return cents == null || cents <= 0
+                            ? '請輸入大於 0 的金額'
+                            : null;
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<int>(
+                      value: dueDay,
+                      decoration: const InputDecoration(labelText: '每月到期日'),
+                      items: List.generate(
+                        28,
+                        (index) => DropdownMenuItem(
+                          value: index + 1,
+                          child: Text('${index + 1} 日'),
+                        ),
+                      ),
+                      onChanged: (value) => dueDay = value ?? dueDay,
+                    ),
+                    const SizedBox(height: 12),
+                    _accountDropdown(
+                      label: billType == BillType.expense ? '付款帳戶' : '繳款銀行帳戶',
+                      value: accountId,
+                      onChanged: (value) => accountId = value ?? accountId,
+                    ),
+                    if (billType == BillType.expense) ...[
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        value: categoryId,
+                        decoration: const InputDecoration(labelText: '支出分類'),
+                        items: expenseCategories
+                            .map((item) => DropdownMenuItem(
+                                  value: item.id,
+                                  child: Text(item.name),
+                                ))
+                            .toList(),
+                        onChanged: (value) => categoryId = value,
+                        validator: (value) => value == null ? '請選擇分類' : null,
+                      ),
+                    ] else ...[
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        value: creditCards.any((item) => item.id == toAccountId)
+                            ? toAccountId
+                            : null,
+                        decoration: const InputDecoration(labelText: '繳款信用卡'),
+                        items: creditCards
+                            .map((item) => DropdownMenuItem(
+                                  value: item.id,
+                                  child: Text(item.name),
+                                ))
+                            .toList(),
+                        onChanged: (value) => toAccountId = value,
+                        validator: (value) => value == null ? '請選擇信用卡帳戶' : null,
+                      ),
+                    ],
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('已設定自動扣繳'),
+                      value: autopay,
+                      onChanged: (value) =>
+                          setDialogState(() => autopay = value),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (!(formKey.currentState?.validate() ?? false)) return;
+                Navigator.pop(
+                  dialogContext,
+                  RecurringBill(
+                    id: existing?.id ?? newId('bill'),
+                    title: title.trim(),
+                    amountCents: parseMoneyToCents(amountText)!,
+                    dueDay: dueDay,
+                    accountId: accountId,
+                    type: billType,
+                    categoryId:
+                        billType == BillType.expense ? categoryId : null,
+                    toAccountId:
+                        billType == BillType.cardPayment ? toAccountId : null,
+                    autopay: autopay,
+                    paidCycles: existing?.paidCycles ?? {},
+                  ),
+                );
+              },
+              child: const Text('儲存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (result == null) return;
+    _commit(() {
+      final index = _data.bills.indexWhere((item) => item.id == result.id);
+      if (index < 0) {
+        _data.bills.add(result);
+      } else {
+        _data.bills[index] = result;
+      }
+    });
+  }
+
+  Future<void> _markBillPaid(RecurringBill bill) async {
+    if (bill.isPaid(_selectedMonth)) return;
+    final dueDate = safeDateForMonth(
+      _selectedMonth.year,
+      _selectedMonth.month,
+      bill.dueDay,
+    );
+    _commit(() {
+      final index = _data.bills.indexWhere((item) => item.id == bill.id);
+      _data.bills[index] = bill.markPaid(_selectedMonth);
+      _data.entries.add(LedgerEntry(
+        id: newId('entry'),
+        title: bill.title,
+        type: bill.type == BillType.cardPayment
+            ? EntryType.transfer
+            : EntryType.expense,
+        amountCents: bill.amountCents,
+        occurredAt: dueDate,
+        categoryId: bill.categoryId,
+        fromAccountId: bill.accountId,
+        toAccountId: bill.toAccountId,
+        note: '由定期帳單產生',
+      ));
+    });
+    _message('已標記繳付並建立交易');
+  }
+
+  Future<void> _showDataManager() async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('資料與備份'),
+        content: const Text('資料會自動儲存在此裝置。建議定期複製 CSV 到安全位置。'),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: _data.toCsv()));
+              if (mounted) _message('已複製 CSV 備份');
+            },
+            child: const Text('複製 CSV'),
+          ),
+          TextButton(
+            onPressed: () async {
+              final raw = await showDialog<String>(
+                context: context,
+                builder: (_) => const _ImportCsvDialog(),
+              );
+              if (raw == null || raw.trim().isEmpty) return;
+              try {
+                final imported = AppData.fromCsv(raw);
+                _commit(() => _data = imported);
+                if (dialogContext.mounted) Navigator.pop(dialogContext);
+                _message('備份還原完成');
+              } on Object catch (error) {
+                _message('無法還原：$error');
+              }
+            },
+            child: const Text('還原 CSV'),
+          ),
+          TextButton(
+            onPressed: () async {
+              final confirmed = await _confirm(
+                '清除全部資料',
+                '此操作無法復原，請先備份 CSV。',
+              );
+              if (!confirmed) return;
+              _commit(() => _data = AppData());
+              if (dialogContext.mounted) Navigator.pop(dialogContext);
+            },
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            child: const Text('清除資料'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('完成'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<bool> _confirm(String title, String message) async {
+    return await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text(title),
+            content: Text(message),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('確定'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
+  void _message(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  Widget _monthSwitcher() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        IconButton(
+          tooltip: '上個月',
+          onPressed: () => _changeMonth(-1),
+          icon: const Icon(Icons.chevron_left),
+        ),
+        SizedBox(
+          width: 130,
+          child: Text(
+            _monthTitle(_selectedMonth),
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+        ),
+        IconButton(
+          tooltip: '下個月',
+          onPressed: () => _changeMonth(1),
+          icon: const Icon(Icons.chevron_right),
+        ),
+      ],
+    );
+  }
+
+  Widget _overviewPage() {
+    final now = DateTime.now();
+    final unpaidBills = _data.bills.where((bill) => !bill.isPaid(now)).toList()
+      ..sort((a, b) => a.dueDay.compareTo(b.dueDay));
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            _MetricCard(
+              title: '淨資產',
+              amountCents: _netWorth,
+              icon: Icons.account_balance_wallet_outlined,
+            ),
+            _MetricCard(
+              title: '本月收入',
+              amountCents: _monthIncome,
+              icon: Icons.south_west,
+              color: Colors.green,
+            ),
+            _MetricCard(
+              title: '本月支出',
+              amountCents: _monthExpense,
+              icon: Icons.north_east,
+              color: Colors.red,
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        _SectionCard(
+          title: '帳戶',
+          action: TextButton.icon(
+            onPressed: _showAccountsManager,
+            icon: const Icon(Icons.settings_outlined),
+            label: const Text('管理'),
+          ),
+          child: _data.accounts.isEmpty
+              ? _EmptyState(
+                  icon: Icons.account_balance_wallet_outlined,
+                  title: '先建立第一個帳戶',
+                  message: '帳戶是餘額、轉帳與信用卡管理的基礎。',
+                  buttonText: '新增帳戶',
+                  onPressed: _showAccountDialog,
+                )
+              : Column(
+                  children: _data.accounts.map((account) {
+                    final balance = _accountBalance(account);
+                    return ListTile(
+                      leading: CircleAvatar(
+                        child: Icon(_accountIcon(account.type)),
+                      ),
+                      title: Text(account.name),
+                      subtitle: Text(
+                        account.type == AccountType.creditCard
+                            ? '${account.type.label} • 結帳 ${account.statementDay} 日 • 繳款 ${account.dueDay} 日'
+                            : account.type.label,
+                      ),
+                      trailing: Text(
+                        '${formatMoney(balance)} 元',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: balance < 0 ? Colors.red : null,
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+        ),
+        const SizedBox(height: 16),
+        _SectionCard(
+          title: '待繳帳單',
+          action: TextButton(
+            onPressed: () => setState(() => _selectedIndex = 3),
+            child: const Text('全部帳單'),
+          ),
+          child: unpaidBills.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 20),
+                  child: Center(child: Text('本月沒有待繳帳單')),
+                )
+              : Column(
+                  children: unpaidBills.take(3).map((bill) {
+                    final due =
+                        safeDateForMonth(now.year, now.month, bill.dueDay);
+                    final overdue =
+                        due.isBefore(DateTime(now.year, now.month, now.day));
+                    return ListTile(
+                      leading: Icon(
+                        overdue ? Icons.warning_amber : Icons.event_outlined,
+                        color: overdue ? Colors.red : null,
+                      ),
+                      title: Text(bill.title),
+                      subtitle: Text(
+                        overdue ? '已逾期' : '${bill.dueDay} 日到期',
+                        style: TextStyle(color: overdue ? Colors.red : null),
+                      ),
+                      trailing: Text('${formatMoney(bill.amountCents)} 元'),
+                    );
+                  }).toList(),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _entriesPage() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        _monthSwitcher(),
+        const SizedBox(height: 8),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _SmallMetric(
+                    label: '收入', cents: _monthIncome, color: Colors.green),
+                _SmallMetric(
+                    label: '支出', cents: _monthExpense, color: Colors.red),
+                _SmallMetric(label: '結餘', cents: _monthIncome - _monthExpense),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (_monthEntries.isEmpty)
+          _EmptyState(
+            icon: Icons.receipt_long_outlined,
+            title: '這個月還沒有交易',
+            message: '記錄第一筆收入、支出或轉帳。',
+            buttonText: '新增交易',
+            onPressed: _showEntryDialog,
+          )
+        else
+          ..._monthEntries.map(_entryTile),
+      ],
+    );
+  }
+
+  Widget _entryTile(LedgerEntry entry) {
+    final category = _category(entry.categoryId)?.name;
+    final from = _account(entry.fromAccountId)?.name;
+    final to = _account(entry.toAccountId)?.name;
+    final accountText = entry.type == EntryType.transfer
+        ? '$from → $to'
+        : entry.type == EntryType.expense
+            ? from
+            : to;
+    final positive =
+        entry.type == EntryType.income || entry.type == EntryType.refund;
+    final color = entry.type == EntryType.transfer
+        ? Colors.blue
+        : positive
+            ? Colors.green
+            : Colors.red;
+    return Card(
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: color.withOpacity(.12),
+          child: Icon(
+            entry.type == EntryType.transfer
+                ? Icons.swap_horiz
+                : positive
+                    ? Icons.south_west
+                    : Icons.north_east,
+            color: color,
+          ),
+        ),
+        title: Text(entry.title),
+        subtitle: Text(
+          [
+            '${entry.occurredAt.month}/${entry.occurredAt.day}',
+            entry.type.label,
+            if (category != null) category,
+            if (accountText != null) accountText,
+          ].join(' • '),
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '${entry.type == EntryType.expense ? '-' : entry.type == EntryType.transfer ? '' : '+'}${formatMoney(entry.amountCents)}',
+              style: TextStyle(color: color, fontWeight: FontWeight.bold),
+            ),
+            PopupMenuButton<String>(
+              onSelected: (value) {
+                if (value == 'edit') _showEntryDialog(existing: entry);
+                if (value == 'delete') _deleteEntry(entry);
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'edit', child: Text('編輯')),
+                PopupMenuItem(value: 'delete', child: Text('刪除')),
+              ],
+            ),
+          ],
+        ),
+        onTap: () => _showEntryDialog(existing: entry),
+      ),
+    );
+  }
+
+  Widget _budgetsPage() {
+    final spending = _data.categories
+        .where((item) => item.kind == CategoryKind.expense)
+        .map((category) => MapEntry(category, _categoryExpense(category.id)))
+        .where((item) => item.value != 0)
+        .toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        _monthSwitcher(),
+        const SizedBox(height: 8),
+        _SectionCard(
+          title: '分類預算',
+          action: TextButton.icon(
+            onPressed: _showBudgetDialog,
+            icon: const Icon(Icons.add),
+            label: const Text('新增'),
+          ),
+          child: _data.budgets.isEmpty
+              ? _EmptyState(
+                  icon: Icons.savings_outlined,
+                  title: '尚未設定預算',
+                  message: '為飲食、交通等分類設定每月上限。',
+                  buttonText: '新增預算',
+                  onPressed: _showBudgetDialog,
+                )
+              : Column(
+                  children: _data.budgets.map((budget) {
+                    final category = _category(budget.categoryId);
+                    final spent =
+                        math.max(0, _categoryExpense(budget.categoryId));
+                    final ratio = spent / budget.monthlyLimitCents;
+                    final warningColor = ratio >= 1
+                        ? Colors.red
+                        : ratio >= .8
+                            ? Colors.orange
+                            : Colors.teal;
+                    return InkWell(
+                      onTap: () => _showBudgetDialog(existing: budget),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                    child: Text(category?.name ?? '已刪除分類')),
+                                Text(
+                                  '${formatMoney(spent)} / ${formatMoney(budget.monthlyLimitCents)} 元',
+                                ),
+                                IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  icon: const Icon(Icons.delete_outline,
+                                      size: 20),
+                                  onPressed: () => _commit(() => _data.budgets
+                                      .removeWhere(
+                                          (item) => item.id == budget.id)),
+                                ),
+                              ],
+                            ),
+                            LinearProgressIndicator(
+                              value: ratio.clamp(0, 1).toDouble(),
+                              color: warningColor,
+                              minHeight: 8,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              ratio >= 1
+                                  ? '已超支 ${formatMoney(spent - budget.monthlyLimitCents)} 元'
+                                  : '還可使用 ${formatMoney(budget.monthlyLimitCents - spent)} 元',
+                              style:
+                                  TextStyle(fontSize: 12, color: warningColor),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+        ),
+        const SizedBox(height: 16),
+        _SectionCard(
+          title: '本月支出分析',
+          child: spending.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(child: Text('尚無分類支出')),
+                )
+              : Column(
+                  children: spending.map((item) {
+                    final ratio =
+                        _monthExpense <= 0 ? 0.0 : item.value / _monthExpense;
+                    return ListTile(
+                      title: Text(item.key.name),
+                      subtitle: LinearProgressIndicator(
+                        value: ratio.clamp(0, 1).toDouble(),
+                      ),
+                      trailing: Text(
+                        '${formatMoney(item.value)} 元\n${(ratio * 100).toStringAsFixed(0)}%',
+                        textAlign: TextAlign.right,
+                      ),
+                    );
+                  }).toList(),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _billsPage() {
+    final bills = [..._data.bills]
+      ..sort((a, b) => a.dueDay.compareTo(b.dueDay));
+    final today = DateTime.now();
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        _monthSwitcher(),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '定期帳單與信用卡繳款',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+            FilledButton.icon(
+              onPressed: _showBillDialog,
+              icon: const Icon(Icons.add),
+              label: const Text('新增帳單'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (bills.isEmpty)
+          _EmptyState(
+            icon: Icons.event_repeat_outlined,
+            title: '尚未建立定期帳單',
+            message: '設定房租、水電、訂閱或信用卡繳款。',
+            buttonText: '新增帳單',
+            onPressed: _showBillDialog,
+          )
+        else
+          ...bills.map((bill) {
+            final paid = bill.isPaid(_selectedMonth);
+            final dueDate = safeDateForMonth(
+              _selectedMonth.year,
+              _selectedMonth.month,
+              bill.dueDay,
+            );
+            final overdue = !paid &&
+                dueDate.isBefore(DateTime(today.year, today.month, today.day));
+            return Card(
+              child: ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: paid
+                      ? Colors.green.withOpacity(.12)
+                      : overdue
+                          ? Colors.red.withOpacity(.12)
+                          : null,
+                  child: Icon(
+                    paid
+                        ? Icons.check
+                        : bill.type == BillType.cardPayment
+                            ? Icons.credit_card
+                            : Icons.receipt_long_outlined,
+                    color: paid
+                        ? Colors.green
+                        : overdue
+                            ? Colors.red
+                            : null,
+                  ),
+                ),
+                title: Text(bill.title),
+                subtitle: Text(
+                  '${bill.dueDay} 日到期 • ${bill.autopay ? '自動扣繳' : bill.type.label} • ${paid ? '已繳' : overdue ? '已逾期' : '待繳'}',
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text('${formatMoney(bill.amountCents)} 元'),
+                    if (!paid)
+                      TextButton(
+                        onPressed: () => _markBillPaid(bill),
+                        child: const Text('標記已繳'),
+                      ),
+                    PopupMenuButton<String>(
+                      onSelected: (value) {
+                        if (value == 'edit') _showBillDialog(existing: bill);
+                        if (value == 'delete') {
+                          _commit(() => _data.bills
+                              .removeWhere((item) => item.id == bill.id));
+                        }
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: 'edit', child: Text('編輯')),
+                        PopupMenuItem(value: 'delete', child: Text('刪除')),
+                      ],
+                    ),
+                  ],
+                ),
+                onTap: () => _showBillDialog(existing: bill),
+              ),
+            );
+          }),
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final totalExpense = _records
-        .where((record) => record.isExpense)
-        .fold<double>(0, (sum, record) => sum + record.amount);
-    final totalIncome = _records
-        .where((record) => !record.isExpense)
-        .fold<double>(0, (sum, record) => sum + record.amount);
-    final totalAssets = _getTotalAccountBalance();
-    final totalAccountBalance = _getTotalAccountBalance();
-
-    final filteredRecords = _records.where((record) {
-      if (_selectedAccountFilter != null && _selectedAccountFilter != '全部帳戶') {
-        return record.accountName == _selectedAccountFilter;
-      }
-      final now = DateTime.now();
-      if (_selectedDate != null) {
-        return record.date.year == _selectedDate!.year &&
-            record.date.month == _selectedDate!.month &&
-            record.date.day == _selectedDate!.day;
-      }
-
-      switch (_selectedRange) {
-        case '年':
-          return record.date.year == now.year;
-        case '週':
-          final startOfWeek = now.subtract(Duration(days: now.weekday - 1));
-          final endOfWeek = startOfWeek.add(const Duration(days: 6));
-          return record.date.isAfter(startOfWeek.subtract(const Duration(days: 1))) &&
-              record.date.isBefore(endOfWeek.add(const Duration(days: 1)));
-        case '日':
-          return record.date.year == now.year &&
-              record.date.month == now.month &&
-              record.date.day == now.day;
-        case '月':
-        default:
-          return record.date.year == now.year && record.date.month == now.month;
-      }
-    }).toList();
-
-    final reportExpense = filteredRecords
-        .where((record) => record.isExpense)
-        .fold<double>(0, (sum, record) => sum + record.amount);
-    final reportIncome = filteredRecords
-        .where((record) => !record.isExpense)
-        .fold<double>(0, (sum, record) => sum + record.amount);
-    final reportRecords = filteredRecords;
-    final overviewRecords = _records.where((record) {
-      if (_selectedDate == null) {
-        return true;
-      }
-      return record.date.year == _selectedDate!.year &&
-          record.date.month == _selectedDate!.month &&
-          record.date.day == _selectedDate!.day;
-    }).toList();
-
+    if (_loading) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
     final pages = [
-      Padding(
-        padding: const EdgeInsets.all(16),
-        child: ListView(
-          children: [
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '目前總資產',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      '${totalAssets.toStringAsFixed(0)} 元',
-                      style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceAround,
-                      children: [
-                        _SummaryTile(label: '支出', value: totalExpense),
-                        _SummaryTile(label: '收入', value: totalIncome),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                    const Divider(),
-                    const SizedBox(height: 8),
-                    Text('帳戶總額', style: Theme.of(context).textTheme.titleMedium),
-                    const SizedBox(height: 8),
-                    ..._accounts.map((account) {
-                      final balance = _getAccountBalance(account);
-                      final change = _getAccountChange(account);
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(account.name),
-                                  Text(
-                                    '初始餘額 ${account.initialBalance.toStringAsFixed(0)} + 交易變動 ${change.toStringAsFixed(0)}',
-                                    style: const TextStyle(fontSize: 12, color: Colors.grey),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                IconButton(
-                                  icon: const Icon(Icons.edit, size: 18),
-                                  onPressed: () => _showAccountDialog(account: account),
-                                ),
-                                IconButton(
-                                  icon: const Icon(Icons.delete, size: 18),
-                                  onPressed: () => _deleteAccount(account),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(width: 8),
-                            Text('${balance.toStringAsFixed(0)} 元'),
-                          ],
-                        ),
-                      );
-                    }),
-                    const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text('全帳戶加總'),
-                        Text('${totalAccountBalance.toStringAsFixed(0)} 元',
-                            style: const TextStyle(fontWeight: FontWeight.bold)),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    const SizedBox(height: 8),
-                    DropdownButtonFormField<String>(
-                      value: _selectedAccountFilter ?? '全部帳戶',
-                      decoration: const InputDecoration(labelText: '付款帳戶來源'),
-                      items: [
-                        const DropdownMenuItem(value: '全部帳戶', child: Text('全部帳戶')),
-                        ..._accounts.map((account) {
-                          return DropdownMenuItem(value: account.name, child: Text(account.name));
-                        }),
-                      ],
-                      onChanged: (value) {
-                        setState(() {
-                          _selectedAccountFilter = value == '全部帳戶' ? null : value;
-                        });
-                      },
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      children: _accounts.map((account) {
-                        return ActionChip(
-                          label: Text(account.name),
-                          avatar: const Icon(Icons.account_balance_wallet, size: 18),
-                          onPressed: () {
-                            _showAccountTransactionsDialog(account);
-                          },
-                        );
-                      }).toList(),
-                    ),
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          TextButton.icon(
-                            onPressed: () => _showAccountDialog(),
-                            icon: const Icon(Icons.add),
-                            label: const Text('新增帳戶'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text('日期查詢'),
-                    const SizedBox(height: 8),
-                    InkWell(
-                      onTap: () async {
-                        final picked = await showDatePicker(
-                          context: context,
-                          initialDate: _selectedDate ?? DateTime.now(),
-                          firstDate: DateTime(2020),
-                          lastDate: DateTime(2100),
-                        );
-                        if (picked != null) {
-                          setState(() {
-                            _selectedDate = picked;
-                          });
-                        }
-                      },
-                      child: InputDecorator(
-                        decoration: const InputDecoration(labelText: '選擇日期'),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(_selectedDate == null
-                                ? '全部日期'
-                                : '${_selectedDate!.year}/${_selectedDate!.month}/${_selectedDate!.day}'),
-                            const Icon(Icons.calendar_today),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextButton(
-                      onPressed: () {
-                        setState(() {
-                          _selectedDate = null;
-                        });
-                      },
-                      child: const Text('清除日期查詢'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            if (overviewRecords.isEmpty)
-              Center(
-                child: Text(_selectedDate == null
-                    ? '目前沒有記錄'
-                    : '目前沒有符合此日期的記錄'),
-              )
-            else
-              SizedBox(
-                height: 320,
-                child: ListView.builder(
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: overviewRecords.length,
-                  itemBuilder: (context, index) {
-                    final record = overviewRecords[index];
-                    return Card(
-                      child: ListTile(
-                        leading: CircleAvatar(
-                          backgroundColor: record.isExpense ? Colors.red[100] : Colors.green[100],
-                          child: Icon(
-                            record.icon,
-                            color: record.isExpense ? Colors.red : Colors.green,
-                          ),
-                        ),
-                        title: Text(record.title),
-                        subtitle: Text(
-                          '${record.isExpense ? '支出' : '收入'} • ${record.paymentMethod} • ${record.date.year}/${record.date.month}/${record.date.day}',
-                        ),
-                        trailing: Text(
-                          '${record.amount.toStringAsFixed(0)} 元',
-                          style: TextStyle(
-                            color: record.isExpense ? Colors.red : Colors.green,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        onTap: () {
-                          final actualIndex = _records.indexOf(record);
-                          _showRecordDialog(record: record, index: actualIndex);
-                        },
-                      ),
-                    );
-                  },
-                ),
-              ),
-          ],
-        ),
-      ),
-      Padding(
-        padding: const EdgeInsets.all(16),
-        child: ListView(
-          children: [
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text('報表篩選'),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      children: ['年', '月', '週', '日'].map((range) {
-                        final selected = _selectedRange == range;
-                        return ChoiceChip(
-                          label: Text(range),
-                          selected: selected,
-                          onSelected: (_) {
-                            setState(() {
-                              _selectedRange = range;
-                            });
-                          },
-                        );
-                      }).toList(),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceAround,
-                      children: [
-                        _SummaryTile(label: '本期支出', value: reportExpense),
-                        _SummaryTile(label: '本期收入', value: reportIncome),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            if (reportRecords.isEmpty)
-              const Center(child: Text('目前沒有符合此期間的記錄'))
-            else
-              SizedBox(
-                height: 320,
-                child: ListView.builder(
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: reportRecords.length,
-                  itemBuilder: (context, index) {
-                    final record = reportRecords[index];
-                    return Card(
-                      child: ListTile(
-                        leading: CircleAvatar(
-                          backgroundColor: record.isExpense ? Colors.red[100] : Colors.green[100],
-                          child: Icon(
-                            record.icon,
-                            color: record.isExpense ? Colors.red : Colors.green,
-                          ),
-                        ),
-                        title: Text(record.title),
-                        subtitle: Text(
-                          '${record.isExpense ? '支出' : '收入'} • ${record.paymentMethod} • ${record.date.year}/${record.date.month}/${record.date.day}',
-                        ),
-                        trailing: Text(
-                          '${record.amount.toStringAsFixed(0)} 元',
-                          style: TextStyle(
-                            color: record.isExpense ? Colors.red : Colors.green,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-          ],
-        ),
+      _overviewPage(),
+      _entriesPage(),
+      _budgetsPage(),
+      _billsPage(),
+      InvestmentPage(
+        data: _data,
+        onChanged: () => _commit(() {}),
       ),
     ];
-
     return Scaffold(
       appBar: AppBar(
-        title: const Text('簡易記帳'),
-        backgroundColor: Theme.of(context).colorScheme.primary,
-        foregroundColor: Colors.white,
-      ),
-      body: pages[_selectedIndex],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex,
-        onDestinationSelected: (index) {
-          setState(() {
-            _selectedIndex = index;
-          });
-        },
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.wallet), label: '消費總覽'),
-          NavigationDestination(icon: Icon(Icons.bar_chart), label: '報表'),
+        title: const Text('安心記帳'),
+        actions: [
+          PopupMenuButton<String>(
+            tooltip: '設定',
+            onSelected: (value) {
+              if (value == 'accounts') _showAccountsManager();
+              if (value == 'categories') _showCategoriesManager();
+              if (value == 'data') _showDataManager();
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'accounts', child: Text('帳戶管理')),
+              PopupMenuItem(value: 'categories', child: Text('分類管理')),
+              PopupMenuItem(value: 'data', child: Text('資料與備份')),
+            ],
+          ),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _showRecordDialog(index: null),
-        icon: const Icon(Icons.add),
-        label: const Text('新增'),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1000),
+            child: pages[_selectedIndex],
+          ),
+        ),
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _selectedIndex,
+        onDestinationSelected: (value) =>
+            setState(() => _selectedIndex = value),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.home_outlined), label: '總覽'),
+          NavigationDestination(
+              icon: Icon(Icons.receipt_long_outlined), label: '明細'),
+          NavigationDestination(
+              icon: Icon(Icons.savings_outlined), label: '預算'),
+          NavigationDestination(
+              icon: Icon(Icons.event_repeat_outlined), label: '帳單'),
+          NavigationDestination(icon: Icon(Icons.show_chart), label: '投資'),
+        ],
+      ),
+      floatingActionButton: _selectedIndex == 4
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: _showEntryDialog,
+              icon: const Icon(Icons.add),
+              label: const Text('新增交易'),
+            ),
+    );
+  }
+}
+
+class _MetricCard extends StatelessWidget {
+  const _MetricCard({
+    required this.title,
+    required this.amountCents,
+    required this.icon,
+    this.color,
+  });
+
+  final String title;
+  final int amountCents;
+  final IconData icon;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 250,
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              CircleAvatar(child: Icon(icon, color: color)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: Theme.of(context).textTheme.bodySmall),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${formatMoney(amountCents)} 元',
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            color: color,
+                            fontWeight: FontWeight.bold,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
 }
 
-class _SummaryTile extends StatelessWidget {
-  const _SummaryTile({required this.label, required this.value});
+class _SmallMetric extends StatelessWidget {
+  const _SmallMetric({required this.label, required this.cents, this.color});
 
   final String label;
-  final double value;
+  final int cents;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
     return Column(
       children: [
-        Text(label, style: const TextStyle(fontSize: 14)),
+        Text(label),
         const SizedBox(height: 4),
         Text(
-          '${value.toStringAsFixed(0)} 元',
-          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+          '${formatMoney(cents)} 元',
+          style: TextStyle(fontWeight: FontWeight.bold, color: color),
         ),
       ],
     );
   }
 }
 
-class AccountItem {
-  AccountItem({required this.name, required this.initialBalance, required this.category});
-
-  final String name;
-  final double initialBalance;
-  final String category;
-}
-
-class ExpenseRecord {
-  ExpenseRecord({
-    required this.title,
-    required this.amount,
-    required this.isExpense,
-    required this.icon,
-    required this.date,
-    required this.paymentMethod,
-    this.accountName,
-  });
+class _SectionCard extends StatelessWidget {
+  const _SectionCard({required this.title, required this.child, this.action});
 
   final String title;
-  final double amount;
-  final bool isExpense;
+  final Widget child;
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(title,
+                      style: Theme.of(context).textTheme.titleMedium),
+                ),
+                if (action != null) action!,
+              ],
+            ),
+            child,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyState extends StatelessWidget {
+  const _EmptyState({
+    required this.icon,
+    required this.title,
+    required this.message,
+    required this.buttonText,
+    required this.onPressed,
+  });
+
   final IconData icon;
-  final DateTime date;
-  final String paymentMethod;
-  String? accountName;
+  final String title;
+  final String message;
+  final String buttonText;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
+      child: Center(
+        child: Column(
+          children: [
+            Icon(icon, size: 44, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(height: 12),
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            Text(message, textAlign: TextAlign.center),
+            const SizedBox(height: 14),
+            FilledButton(onPressed: onPressed, child: Text(buttonText)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ImportCsvDialog extends StatefulWidget {
+  const _ImportCsvDialog();
+
+  @override
+  State<_ImportCsvDialog> createState() => _ImportCsvDialogState();
+}
+
+class _ImportCsvDialogState extends State<_ImportCsvDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('還原 CSV'),
+      content: SizedBox(
+        width: 560,
+        child: TextField(
+          controller: _controller,
+          minLines: 8,
+          maxLines: 16,
+          decoration: const InputDecoration(
+            labelText: '貼上 CSV 備份內容',
+            alignLabelWithHint: true,
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () async {
+            final data = await Clipboard.getData(Clipboard.kTextPlain);
+            if (data?.text != null) _controller.text = data!.text!;
+          },
+          child: const Text('從剪貼簿貼上'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, _controller.text),
+          child: const Text('還原'),
+        ),
+      ],
+    );
+  }
 }
